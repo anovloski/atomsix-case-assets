@@ -1,31 +1,47 @@
-name: Atualizar imagens dos cases
-on:
-  schedule:
-    - cron: "0 7 * * *"
-  workflow_dispatch:
-    inputs:
-      teste:
-        description: "true = so mostra o que mudaria, sem salvar"
-        default: "true"
-permissions:
-  contents: write
-jobs:
-  atualizar:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install requests beautifulsoup4
-      - name: Rodar script
-        env:
-          TESTE: ${{ github.event.inputs.teste || 'false' }}
-        run: python .github/workflows/scripts/atualizar_cases.py
-      - name: Salvar mudancas
-        if: ${{ (github.event.inputs.teste || 'false') != 'true' }}
-        run: |
-          git config user.name "atualizador-cases"
-          git config user.email "actions@users.noreply.github.com"
-          git add -A
-          git diff --cached --quiet || (git commit -m "Atualiza imagens dos cases" && git push)
+import os, re, sys, hashlib
+from urllib.parse import quote, unquote
+import requests
+
+BASE = "https://www.atomsix.com.br"
+TESTE = os.environ.get("TESTE", "false") == "true"
+S = requests.Session()
+S.headers["User-Agent"] = "Mozilla/5.0 (atomsix-case-assets)"
+
+def get(url):
+    return S.get(url, timeout=60)
+
+def salvar(path, data):
+    if os.path.exists(path) and hashlib.md5(open(path, "rb").read()).digest() == hashlib.md5(data).digest():
+        return 0
+    print(("[teste] mudaria: " if TESTE else "salvo: ") + path)
+    if not TESTE:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").write(data)
+    return 1
+
+lista = get(BASE + "/pt-br/projetos").text
+thumbs = {}
+for m in re.finditer(r"url=(%2Fassets%2Four-work%2FNew%2FThumb[^&\"]+)", lista):
+    caminho = unquote(unquote(m.group(1)))
+    nome = re.search(r"Thumb Case (.+?)(?: 2)?\.png", caminho)
+    if nome:
+        thumbs[nome.group(1).split()[0].lower()] = caminho
+slugs = set(thumbs) | set(re.findall(r"projetos/([a-z0-9-]+)", lista))
+print(f"{len(slugs)} cases candidatos: {sorted(slugs)}")
+
+mudou = 0
+for slug in sorted(slugs):
+    pag = get(f"{BASE}/pt-br/projetos/{slug}")
+    if pag.status_code != 200:
+        print(f"{slug}: pagina nao existe ({pag.status_code}), pulado")
+        continue
+    nomes = sorted(set(re.findall(rf"/assets/single-project/{slug}/(test\d+\.png)", unquote(pag.text))))
+    try:
+        if slug in thumbs:
+            mudou += salvar(f"{slug}/thumb.png", get(BASE + quote(thumbs[slug])).content)
+        for n in nomes:
+            mudou += salvar(f"{slug}/{n}", get(f"{BASE}/assets/single-project/{slug}/{n}").content)
+        print(f"{slug}: {'capa + ' if slug in thumbs else 'sem capa + '}{len(nomes)} telas" + ("" if os.path.isdir(slug) else "  (CASE NOVO)"))
+    except Exception as e:
+        print(f"ERRO em {slug}: {e}", file=sys.stderr)
+print(f"{mudou} arquivos novos ou alterados")
